@@ -10,22 +10,23 @@ Params = List[Dict[str, jnp.ndarray]]
 AdamState = Dict[str, Any]
 
 
-def build_input(q, b, r, v_o, tau):
-    return jnp.concatenate([q, b, r, v_o, tau], axis=-1)
+def build_input(q, b, r, p_o, v_o, tau):
+    return jnp.concatenate([q, b, r, p_o, v_o, tau], axis=-1)
 
 
-def value_scalar(params: Params, q, b, r, v_o, tau):
+def value_scalar(params: Params, q, b, r, p_o, v_o, tau):
     q = jnp.asarray(q, dtype=jnp.float32).reshape(1, 7)
     b = jnp.asarray(b, dtype=jnp.float32).reshape(1, 3)
     r = jnp.asarray(r, dtype=jnp.float32).reshape(1, 3)
+    p_o = jnp.asarray(p_o, dtype=jnp.float32).reshape(1, 3)
     v_o = jnp.asarray(v_o, dtype=jnp.float32).reshape(1, 3)
     tau = jnp.asarray(tau, dtype=jnp.float32).reshape(1, 1)
-    return apply_value(params, build_input(q, b, r, v_o, tau))[0]
+    return apply_value(params, build_input(q, b, r, p_o, v_o, tau))[0]
 
 
-def value_and_grads(params: Params, q, b, r, v_o, tau):
-    grad_fn = jax.value_and_grad(value_scalar, argnums=(1, 2, 3, 5))
-    return grad_fn(params, q, b, r, v_o, tau)
+def value_and_grads(params: Params, q, b, r, p_o, v_o, tau):
+    grad_fn = jax.value_and_grad(value_scalar, argnums=(1, 2, 3, 4, 5, 6))
+    return grad_fn(params, q, b, r, p_o, v_o, tau)
 
 
 value_and_grads_jit = jax.jit(value_and_grads)
@@ -80,13 +81,14 @@ def policy_terms(
 
 
 def value_grads_batch(params: Params, batch: Dict[str, jnp.ndarray], suffix: str = ""):
-    def v_for_state(q_i, b_i, r_i, v_i, tau_i):
-        return value_scalar(params, q_i, b_i, r_i, v_i, tau_i)
+    def v_for_state(q_i, b_i, r_i, p_o_i, v_i, tau_i):
+        return value_scalar(params, q_i, b_i, r_i, p_o_i, v_i, tau_i)
 
     args = (
         batch["q" + suffix],
         batch["b" + suffix],
         batch["r" + suffix],
+        batch["p_o" + suffix],
         batch["v_o" + suffix],
         batch["tau" + suffix],
     )
@@ -104,6 +106,7 @@ def timeout_loss(params: Params, batch: Dict[str, jnp.ndarray]):
             batch["q_t"],
             batch["b_t"],
             batch["r_t"],
+            batch["p_o_t"],
             batch["v_o_t"],
             batch["tau_t"],
         ),
@@ -119,6 +122,7 @@ def goal_loss(params: Params, batch: Dict[str, jnp.ndarray]):
             batch["q_g"],
             batch["b_g"],
             batch["r_g"],
+            batch["p_o_g"],
             batch["v_o_g"],
             batch["tau_g"],
         ),
@@ -169,7 +173,7 @@ def hjb_residual_loss(params: Params, batch: Dict[str, jnp.ndarray]):
     r_dot = jnp.einsum("bij,bj->bi", batch["jac_ee"], u_q) + u_b - batch["v_o"]
     control_cost = 0.5 * jnp.sum((u_q ** 2) * batch["r_q_diag"].reshape(1, 7), axis=1)
     control_cost += 0.5 * jnp.sum((u_b ** 2) * batch["r_b_diag"].reshape(1, 3), axis=1)
-    control_cost += 0.5 * gain * jnp.sum(r_dot ** 2, axis=1)
+    # control_cost += 0.5 * gain * jnp.sum(r_dot ** 2, axis=1)
 
     drift_term = jnp.sum(dv_dq * u_q, axis=1)
     drift_term += jnp.sum(dv_db * u_b, axis=1)
@@ -182,12 +186,17 @@ def hjb_residual_loss(params: Params, batch: Dict[str, jnp.ndarray]):
     return jnp.sum(continuation * residual ** 2) / jnp.maximum(jnp.sum(continuation), 1.0)
 
 
-def total_loss(params: Params, batch: Dict[str, jnp.ndarray], cpd: float, ctr: float, cgoal: float):
+def total_loss(params: Params, batch: Dict[str, jnp.ndarray], cpd: float, ctr: float, cd: float, cgoal: float):
     loss_pde = hjb_residual_loss(params, batch)
     loss_timeout = timeout_loss(params, batch)
     loss_goal = goal_loss(params, batch)
-    loss = cpd * loss_pde + ctr * loss_timeout + cgoal * loss_goal
-    return loss, (loss_pde, loss_timeout, loss_goal)
+    loss_distance = distance_loss(batch["r"], batch["goal_pos_tol"])
+    loss = cpd * loss_pde + ctr * loss_timeout + cd * loss_distance + cgoal * loss_goal
+    return loss, (loss_pde, loss_timeout, loss_distance, loss_goal)
+
+def distance_loss(r, goal_pos_tol):
+    distance = jnp.linalg.norm(r, axis=1)
+    return jnp.mean(jnp.maximum(0.0, distance - goal_pos_tol) ** 2)
 
 
 def adam_init(params: Params) -> AdamState:
@@ -231,20 +240,22 @@ def train_step(
         lr: float,
         cpd: float,
         ctr: float,
+        cd: float,
         cgoal: float,
         clip_norm: float,
 ):
     (loss, aux), grads = jax.value_and_grad(total_loss, has_aux=True)(
-        params, batch, cpd, ctr, cgoal
+        params, batch, cpd, ctr, cd, cgoal
     )
     params, opt_state = adam_update(params, grads, opt_state, lr, clip_norm)
-    return params, opt_state, loss, aux[0], aux[1], aux[2]
+    return params, opt_state, loss, aux[0], aux[1], aux[2], aux[3]
 
 
 def make_batch(
         q_np,
         b_np,
         r_np,
+        p_o_np,
         v_o_np,
         tau_np,
         jac_ee_np,
@@ -267,7 +278,7 @@ def make_batch(
         entry_guard_width,
         entry_velocity_weight,
         r_q_diag_np,
-        r_b_diag_np,
+        r_b_diag_np
 ):
     r_q_diag = jnp.asarray(r_q_diag_np, dtype=jnp.float32)
     r_b_diag = jnp.asarray(r_b_diag_np, dtype=jnp.float32)
@@ -275,6 +286,7 @@ def make_batch(
         "q": jnp.asarray(q_np, dtype=jnp.float32),
         "b": jnp.asarray(b_np, dtype=jnp.float32),
         "r": jnp.asarray(r_np, dtype=jnp.float32),
+        "p_o": jnp.asarray(p_o_np, dtype=jnp.float32),
         "v_o": jnp.asarray(v_o_np, dtype=jnp.float32),
         "tau": jnp.asarray(tau_np, dtype=jnp.float32),
         "jac_ee": jnp.asarray(jac_ee_np, dtype=jnp.float32),
@@ -308,6 +320,7 @@ def policy_np(
         q,
         b,
         r,
+        p_o,
         v_o,
         tau,
         jac_ee,
@@ -326,6 +339,7 @@ def policy_np(
         jnp.asarray(jac_ee, dtype=jnp.float32).reshape(1, 3, 7),
         jnp.asarray(r_q_diag, dtype=jnp.float32),
         jnp.asarray(r_b_diag, dtype=jnp.float32),
+        jnp.asarray(p_o, dtype=jnp.float32).reshape(1, 3),
         jnp.asarray(r, dtype=jnp.float32).reshape(1, 3),
         jnp.asarray(v_o, dtype=jnp.float32).reshape(1, 3),
         jnp.asarray(goal_pos_tol, dtype=jnp.float32),
