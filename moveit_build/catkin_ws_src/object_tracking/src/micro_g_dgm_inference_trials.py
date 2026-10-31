@@ -146,8 +146,13 @@ def main():
     rospy.set_param("~out_path", str(results_dir / "micro_g_dgm_inference_step_path.csv"))
 
     summary_stats = {
-        "total_trials": 0, "successes": 0, "failures": 0,
-        "position_only": 0, "grasp_ready": 0,
+        "total_trials": 0,
+        "valid_trials": 0,
+        "starts_within_tolerance": 0,
+        "successes": 0,
+        "failures": 0,
+        "position_only": 0,
+        "grasp_ready": 0,
     }
 
     M = int(rospy.get_param("~M", 100))
@@ -167,7 +172,7 @@ def main():
     vo_min = np.array(rospy.get_param("~vo_min", [-0.05, -0.05, -0.02]), dtype=float)
     vo_max = np.array(rospy.get_param("~vo_max", [0.05, 0.05, 0.02]), dtype=float)
     qdot_max = np.array(rospy.get_param("~joint_vel_limits", DEFAULT_QDOT_MAX.tolist()), dtype=float)
-    bdot_max = np.array(rospy.get_param("~base_vel_limits", [0.08, 0.08, 0.08]), dtype=float)
+    bdot_max = np.array(rospy.get_param("~base_vel_limits", [0.8, 0.8, 0.8]), dtype=float)
     rq = np.array(rospy.get_param("~R_q_diag", [0.15] * 7), dtype=float)
     rb = np.array(rospy.get_param("~R_b_diag", [0.5] * 3), dtype=float)
     entry_guard = float(rospy.get_param("~entry_guard_width", 0.1))
@@ -201,7 +206,9 @@ def main():
         ee0 = b0 + np.array([ee0_pose.position.x, ee0_pose.position.y, ee0_pose.position.z])
         p0 = ee0 - r0
         vo = rng.uniform(vo_min, vo_max)
-
+        starts_within_tolerance = 0
+        valid_trial = 0
+        
         for tol in tolerances:
             cfg = MicroGRolloutConfig(
                 T=T, dt=dt, joint_min=JMIN, joint_max=JMAX,
@@ -212,14 +219,25 @@ def main():
                 reach_min=reach_min, reach_max=reach_max,
                 require_final_reachable=False,
             )
-            rospy.loginfo("Trial %d with config %s", start_id, cfg)
+            if r0 is not None:
+                if  np.linalg.norm(r0) <= cfg.grasp_pos_tol:
+                    starts_within_tolerance = 1
+                    valid_trial = 1
+                elif np.linalg.norm(r0) > cfg.reach_max:
+                    valid_trial = 0
+                    rospy.logwarn("Trial %d: Sampled relative position r0=%s is invalid; skipping trial", start_id, r0)
+                else:
+                    valid_trial = 1
+                    rospy.loginfo("Trial %d: Starting rollout with q0=%s, b0=%s, p0=%s, vo=%s", start_id, q0, b0, p0, vo)
+            
+            # rospy.loginfo("Trial %d with config %s", start_id, cfg)
             odom = make_odom(p0, vo, world_frame)
             started = time.perf_counter()
             error_type = error_message = ""
             termination = "unknown"
             step_records = []
             try: 
-                rospy.loginfo("Inference trial %d: Starting rollout with q0=%s, b0=%s, p0=%s, vo=%s", start_id, q0, b0, p0, vo)
+                # rospy.loginfo("Inference trial %d: Starting rollout with q0=%s, b0=%s, p0=%s, vo=%s", start_id, q0, b0, p0, vo)
                 traj, q_hist, b_hist, _ = rollout_micro_g_dgm_persistent_policy(
                     model, q0, b0, odom, names, group, cfg, fk_client=fk_client,
                     step_records=step_records,
@@ -227,6 +245,7 @@ def main():
                 rospy.loginfo("Inference trial %d: Rollout completed with %d steps", start_id, len(step_records))
                 termination = "position_tolerance" if len(traj.joint_trajectory.points) < int(np.ceil(T / dt)) + 1 else "timeout"
             except Exception as exc:
+                rospy.logwarn("Inference trial %d: Rollout failed with exception %s: %s", start_id, type(exc).__name__, str(exc))
                 traj = None
                 q_hist, b_hist = np.array([q0]), np.array([b0])
                 termination, error_type, error_message = "exception", type(exc).__name__, str(exc)
@@ -270,6 +289,8 @@ def main():
             # grasp_ready = [position_ready[i] and i < len(velocity_ready) and velocity_ready[i] for i in range(len(position_ready))]
             grasp_ready = [position_ready[i] for i in range(len(position_ready))]
             summary_stats["total_trials"] += 1
+            summary_stats["starts_within_tolerance"] += int(starts_within_tolerance)
+            summary_stats["valid_trials"] += valid_trial
             summary_stats["successes"] += int(any(grasp_ready))
             summary_stats["failures"] += int(not any(grasp_ready))
             summary_stats["position_only"] += int(any(position_ready) and not any(grasp_ready))
@@ -314,12 +335,22 @@ def main():
                 "initial_in_distribution": bool(np.all(q0 >= JMIN) and np.all(q0 <= JMAX) and np.all(b0 >= base_min) and np.all(b0 <= base_max) and np.all(r0 >= rel_min) and np.all(r0 <= rel_max) and np.all(vo >= vo_min) and np.all(vo <= vo_max)),
                 "odometry_age_start_s": 0.0,
             }
-            row.update(vec("start_position", p0)); row.update(quat("start_orientation", odom.pose.pose.orientation)); row.update(vec("start_velocity", vo))
-            row.update(vec("end_position", object_positions[-1])); row.update(quat("end_orientation", odom.pose.pose.orientation)); row.update(vec("end_velocity", vo))
-            row.update(vec("r_start", rs[0])); row.update(vec("r_min", rs[imin])); row.update(vec("r_last", rs[-1]))
-            row.update(vec("base_start", bs[0])); row.update(vec("base_end", bs[-1])); row.update(vec("base_closest_to_object", bs[ibase]))
-            row.update(numbered("q_start", q0)); row.update(numbered("q_end", qs[-1]))
-            row.update(quat("ee_orientation_start", ee_poses[0].orientation)); row.update(quat("ee_orientation_end", ee_poses[-1].orientation))
+            row.update(vec("start_position", p0)); 
+            row.update(quat("start_orientation", odom.pose.pose.orientation)); 
+            row.update(vec("start_velocity", vo))
+            row.update(vec("end_position", object_positions[-1])); 
+            row.update(quat("end_orientation", odom.pose.pose.orientation)); 
+            row.update(vec("end_velocity", vo))
+            row.update(vec("r_start", rs[0])); 
+            row.update(vec("r_min", rs[imin])); 
+            row.update(vec("r_last", rs[-1]))
+            row.update(vec("base_start", bs[0])); 
+            row.update(vec("base_end", bs[-1])); 
+            row.update(vec("base_closest_to_object", bs[ibase]))
+            row.update(numbered("q_start", q0)); 
+            row.update(numbered("q_end", qs[-1]))
+            row.update(quat("ee_orientation_start", ee_poses[0].orientation)); 
+            row.update(quat("ee_orientation_end", ee_poses[-1].orientation))
             rows.append(row)
             rospy.loginfo("Trial %d tol %.3f: min |r|=%.4f success=%s", start_id, tol, rnorms[imin], row["success"])
 
