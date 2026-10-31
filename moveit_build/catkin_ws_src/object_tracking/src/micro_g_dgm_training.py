@@ -11,6 +11,7 @@ import numpy as np
 import rospy
 from moveit_commander import MoveGroupCommander
 from moveit_msgs.srv import GetStateValidity
+import random
 
 from object_tracking.dgm_jax import (
     init_mlp_params,
@@ -21,9 +22,9 @@ from object_tracking.dgm_jax import (
 )
 from object_tracking.fk_client import FKClient
 from object_tracking.micro_g_dgm_hjb_loss import adam_init, build_input, make_batch, train_step
+from object_tracking.micro_g_dgm_rollout import object_state_from_odom
 
-
-from moveit_msgs.msg import RobotState
+from moveit_msgs.msg import RobotState 
 from sensor_msgs.msg import JointState
 
 def robot_state_from_q(active_joints, q):
@@ -145,6 +146,31 @@ def fk_position_batch(fk_client, active_joints, q_np):
         out[i, :] = fk_client.ee_position(active_joints, q_np[i])
     return out
 
+def batch_object_state_from_odom(fk_client, active_joints, q_np, b_np, r_np, v_o_np):
+    p_ee_local_np = fk_position_batch(fk_client, active_joints, q_np)
+    p_ee_np = b_np + p_ee_local_np
+    p_o_np = p_ee_np - r_np
+    return object_state_from_odom(p_o_np, v_o_np)
+
+def online_collect_object_state_from_odom(dt, q_row, object_odom, dt_delta=0.01):
+    """
+     Collect object state(position, velocity, time_lapse) from odometry at time interval dt.
+    """
+    current_time = rospy.get_time()
+    object_state_list = []
+    for i in range(q_row.shape[0]):
+        p_o, v_o, stamp = object_state_from_odom(object_odom)
+        dt = current_time - stamp
+        if dt < 0.0:
+            rospy.logwarn("Object odometry timestamp is in the future: dt=%.3f", dt)
+            continue
+        if dt > 0.5:
+            rospy.logwarn("Object odometry timestamp is too old: dt=%.3f", dt)
+            continue
+        rospy.sleep(dt)  # Sleep for a short time to avoid overwhelming the FK service
+        object_state_list.append((p_o, v_o, dt + dt*dt_delta*random.uniform(-1, 1)))  # Add a small random noise to dt to avoid identical timestamps
+    return np.array(object_state_list)
+    
 
 def reachability_shell_cost(p_ee_local_np, r_np, reach_min, reach_max, weight):
     if weight <= 0.0:
@@ -174,8 +200,8 @@ def make_training_batch(
         validity_svc,
         active_joints,
         group_name,
-        batch,
-        bt,
+        batch_size,
+        bt_size,
         T,
         jmin,
         jmax,
@@ -201,28 +227,44 @@ def make_training_batch(
         timeout_failure_cost,
         running_time_cost,
         fk_client,
+        object_odom,
         use_validity,
+
 ):
-    q_np = sample_q_batch(validity_svc, active_joints, group_name, jmin, jmax, batch, use_validity)
-    b_np = sample_box(batch, base_min, base_max)
+    q_np = sample_q_batch(validity_svc, active_joints, group_name, jmin, jmax, batch_size, use_validity)
+    b_np = sample_box(batch_size, base_min, base_max)
     # Include near/inside-position points; the loss masks only states whose
     # derived policy meets both position and relative-velocity entry tests.
     r_np = sample_controlled_entry_pde(
-        batch, rel_min, rel_max, goal_tol, entry_guard_width
+        batch_size, rel_min, rel_max, goal_tol, entry_guard_width
     )
-    v_o_np = sample_const_velocities(batch, vo_min, vo_max) # sample constant object velocities, consistent with the t/tau progression in the rollout
-    tau_np = np.random.uniform(0.0, T, (batch, 1)).astype(np.float64)[::-1]
-    # tau_np = np.sort(np.random.uniform(0.0, T, (batch, 1)).astype(np.float64))
-    # tau_np = np.asarray(list(range(batch, 0, -1)), dtype=np.float64).reshape((batch, 1)) * (T / batch) # linearly decreasing tau from T to 0
+    v_o_np = sample_const_velocities(batch_size, vo_min, vo_max) # sample constant object velocities, consistent with the t/tau progression in the rollout
+
+    object_state_list = online_collect_object_state_from_odom(tau_np, q_np, object_odom, dt_delta=0.01)
+    tau_np = np.array([state[2] for state in object_state_list], dtype=np.float64)
+    if len(object_state_list) < batch_size:
+        rospy.logwarn("Only collected %d/%d object states from odometry; using last known state for remaining samples", len(object_state_list), batch_size)
+        last_state = object_state_list[-1]
+        for _ in range(batch_size - len(object_state_list)):
+            object_state_list.append(last_state)
+    p_o_np = np.array([state[0] for state in object_state_list], dtype=np.float64)
+    v_o_np = np.array([state[1] for state in object_state_list], dtype=np.float64)
+    
+    
+    # tau_np = p.random.uniform(0.0, T, (batch_size, 1)).astype(np.float64)[::-1]
+    # tau_np = np.sort(np.random.uniform(0.0, T, (batch_size, 1)).astype(np.float64))
+    # tau_np = np.asarray(list(range(batch_size, 0, -1)), dtype=np.float64).reshape((batch_size, 1)) * (T / batch_size) # linearly decreasing tau from T to 0
     jac_np = jacobian_batch(group, q_np)
     p_ee_local_np = fk_position_batch(fk_client, active_joints, q_np)
 
-    q_t_np = sample_q_batch(validity_svc, active_joints, group_name, jmin, jmax, bt, use_validity)
-    b_t_np = sample_box(bt, base_min, base_max)
+    q_t_np = sample_q_batch(validity_svc, active_joints, group_name, jmin, jmax, bt_size, use_validity)
+
+
+    b_t_np = sample_box(bt_size, base_min, base_max)
     # tau is remaining time, so horizon expiration is always tau == 0.
-    r_t_np = sample_outside_goal(bt, rel_min, rel_max, goal_tol)
-    v_o_t_np = v_o_np[np.random.choice(v_o_np.shape[0], size=bt, replace=True), :] # sample from the training batch to ensure consistency with the sampled object velocities
-    tau_t_np = np.zeros((bt, 1), dtype=np.float64)
+    r_t_np = sample_outside_goal(bt_size, rel_min, rel_max, goal_tol)
+    v_o_t_np = v_o_np[np.random.choice(v_o_np.shape[0], size=bt_size, replace=True), :] # sample from the training batch to ensure consistency with the sampled object velocities
+    tau_t_np = np.zeros((bt_size, 1), dtype=np.float64)
     p_ee_local_t_np = fk_position_batch(fk_client, active_joints, q_t_np)
 
     distance_to_goal_np = np.maximum(0.0, np.linalg.norm(r_np, axis=1) - goal_tol)
@@ -231,24 +273,25 @@ def make_training_batch(
 
     timeout_distance_np = np.maximum(0.0, np.linalg.norm(r_t_np, axis=1) - goal_tol)
     phi_t_np = 0.5 * QrT * timeout_distance_np ** 2 + timeout_failure_cost
-    phi_t_np += 0.5 * Qv * np.sum(v_o_t_np * v_o_t_np, axis=1)
+    phi_t_np += 0.5 * Qv * np.sum(v_o_t_np * v_o_t_np, axis=1)  
     phi_t_np += reachability_shell_cost(p_ee_local_t_np, r_t_np, reach_min, reach_max, QreachT)
 
     # Absorption is a spatial boundary condition for every remaining time.
-    q_g_np = sample_q_batch(validity_svc, active_joints, group_name, jmin, jmax, bt, use_validity)
-    b_g_np = sample_box(bt, base_min, base_max)
-    r_g_np = sample_absorbing_goal(bt, goal_tol)
-    v_o_g_np = sample_const_velocities(bt, vo_min, vo_max)
-    tau_g_np = np.random.uniform(0.0, T, (bt, 1)).astype(np.float64)[::-1]
-    # tau_g_np = np.sort(np.random.uniform(0.0, T, (bt, 1)).astype(np.float64)) 
-    # tau_g_np = np.asarray(list(range(bt, 0, -1)), dtype=np.float64).reshape((bt, 1)) * (T / bt) # linearly decreasing tau from T to 0
-    phi_g_np = np.zeros((bt,), dtype=np.float64)
+    q_g_np = sample_q_batch(validity_svc, active_joints, group_name, jmin, jmax, bt_size, use_validity)
+    b_g_np = sample_box(bt_size, base_min, base_max)
+    r_g_np = sample_absorbing_goal(bt_size, goal_tol)
+    v_o_g_np = sample_const_velocities(bt_size, vo_min, vo_max)
+    tau_g_np = np.random.uniform(0.0, T, (bt_size, 1)).astype(np.float64)[::-1]
+    # tau_g_np = np.sort(np.random.uniform(0.0, T, (bt_size, 1)).astype(np.float64)) 
+    # tau_g_np = np.asarray(list(range(bt_size, 0, -1)), dtype=np.float64).reshape((bt_size, 1)) * (T / bt_size) # linearly decreasing tau from T to 0
+    phi_g_np = np.zeros((bt_size,), dtype=np.float64)
     jac_g_np = jacobian_batch(group, q_g_np)
 
     return make_batch(
         q_np=q_np,
         b_np=b_np,
         r_np=r_np,
+        p_o_np=p_o_np,
         v_o_np=v_o_np,
         tau_np=tau_np,
         jac_ee_np=jac_np,
@@ -285,6 +328,7 @@ def main():
     if len(active_joints) != 7:
         raise RuntimeError(f"Expected 7 active joints, got {len(active_joints)}: {active_joints}")
 
+    in_dim = 17
     T = float(rospy.get_param("~T", 2.0))
     iters = int(rospy.get_param("~iters", 5000))
     batch = int(rospy.get_param("~batch", 192))
@@ -316,6 +360,7 @@ def main():
     Cpd = float(rospy.get_param("~Cpd", 1e5))
     Ctr = float(rospy.get_param("~Ctr", 1e-2))
     Cgoal = float(rospy.get_param("~Cgoal", 1e3))
+    Cd = float(rospy.get_param("~Cd", 1e3))
 
     goal_tol = float(rospy.get_param("~goal_tol", 1e-1))
     goal_vel_tol = float(
@@ -347,6 +392,8 @@ def main():
     vo_min = np.array(rospy.get_param("~vo_min", [-0.05, -0.05, -0.02]), dtype=np.float64)
     vo_max = np.array(rospy.get_param("~vo_max", [0.05, 0.05, 0.02]), dtype=np.float64)
 
+    
+
     fk_service = rospy.get_param("~fk_service", "/compute_fk")
     service_wait_timeout = float(rospy.get_param("~service_wait_timeout", 30.0))
     fk_client = FKClient(
@@ -374,7 +421,7 @@ def main():
         if architecture == "piratenet":
             model = init_piratenet_params(
                 jax.random.PRNGKey(seed),
-                in_dim=17,
+                in_dim=in_dim,
                 hidden=hidden,
                 blocks=pirate_blocks,
                 fourier_scale=fourier_scale,
@@ -382,7 +429,7 @@ def main():
                 input_max=np.concatenate([jmax, base_max, rel_max, vo_max, [T]]),
             )
         elif architecture == "mlp":
-            model = init_mlp_params(jax.random.PRNGKey(seed), in_dim=17, hidden=hidden, depth=depth)
+            model = init_mlp_params(jax.random.PRNGKey(seed), in_dim=in_dim, hidden=hidden, depth=depth)
         else:
             raise ValueError("~architecture must be either 'mlp' or 'piratenet'")
         opt_state = adam_init(model)
@@ -394,7 +441,7 @@ def main():
 
     meta = {
         "format": "micro_g_dgm_v1",
-        "in_dim": 17,
+        "in_dim": in_dim,
         "hidden": hidden,
         "depth": depth,
         "architecture": architecture,
@@ -433,8 +480,8 @@ def main():
             validity_svc=validity_svc,
             active_joints=active_joints,
             group_name=group_name,
-            batch=batch,
-            bt=bt,
+            batch_size=batch,
+            bt_size=bt,
             T=T,
             jmin=jmin,
             jmax=jmax,
@@ -478,8 +525,8 @@ def main():
             opt_state = adam_init(model)
             physics_init_pending = False
             rospy.loginfo("Initialized PirateNet output layer from timeout and goal boundaries")
-        model, opt_state, loss, loss_pde, loss_timeout, loss_goal = train_step(
-            model, opt_state, train_batch, lr, Cpd, Ctr, Cgoal, grad_clip_norm
+        model, opt_state, loss, loss_pde, loss_timeout, loss_distance, loss_goal = train_step(
+            model, opt_state, train_batch, lr, Cpd,  Ctr, Cd, Cgoal, grad_clip_norm
         )
         last_loss = float(loss)
 
@@ -487,13 +534,12 @@ def main():
             elapsed = time.time() - t0
             save_checkpoint(out_path, model, opt_state, meta=meta, loss=last_loss)
             rospy.loginfo(
-                "micro_g iter=%d pde=%.6f timeout=%.6f goal=%.6f loss=%.6f elapsed=%.1fs",
-                it, float(loss_pde), float(loss_timeout), float(loss_goal), last_loss, elapsed,
+                "micro_g iter=%d pde=%.6f timeout=%.6f distance=%.6f goal=%.6f loss=%.6f elapsed=%.1fs",
+                it, float(loss_pde), float(loss_timeout), float(loss_distance), float(loss_goal), last_loss, elapsed,
             )
             with open(train_perf_path, "a") as f:
                 f.write(
-                    f"{it},{float(loss_pde)},{float(loss_timeout)},"
-                    f"{float(loss_goal)},{last_loss},{elapsed}\n"
+                    f"{it},{float(loss_pde)},{float(loss_timeout)},{float(loss_distance)},{float(loss_goal)},{last_loss},{elapsed}\n"
                 )
 
     save_checkpoint(out_path, model, opt_state, meta=meta, loss=last_loss)
