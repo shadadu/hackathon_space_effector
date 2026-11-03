@@ -116,7 +116,7 @@ class MicroGDGMPlannerService:
         self.last_odom = None
         self.last_base_odom = None
         self.tf_buffer = tf2_ros.Buffer()
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
+        # self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
         rospy.Subscriber(self.object_topic, Odometry, self.cb_object, queue_size=1)
         if self.base_odom_topic:
             rospy.Subscriber(self.base_odom_topic, Odometry, self.cb_base_odom, queue_size=1)

@@ -51,7 +51,7 @@ def init_piratenet_params(
     input_min = -jnp.ones((in_dim,), dtype=jnp.float32) if input_min is None else jnp.asarray(input_min, dtype=jnp.float32)
     input_max = jnp.ones((in_dim,), dtype=jnp.float32) if input_max is None else jnp.asarray(input_max, dtype=jnp.float32)
     if input_min.shape != (in_dim,) or input_max.shape != (in_dim,):
-        raise ValueError(f"Expected input bounds with shape ({in_dim},)")
+        raise ValueError(f"Expected input bounds with shape ({in_dim},) but got {input_min.shape} and {input_max.shape}")
     if np.any(np.asarray(input_max) <= np.asarray(input_min)):
         raise ValueError("Each PirateNet input maximum must exceed its minimum")
 
@@ -230,7 +230,12 @@ def adam_update(params: Params, grads: Params, state: AdamState, lr: float, clip
 
 
 @jax.jit
-def train_step(params: Params, opt_state: AdamState, batch: Dict[str, jnp.ndarray], lr: float, cpd: float, ctr: float):
+def train_step(params: Params, 
+               opt_state: AdamState, 
+               batch: Dict[str, jnp.ndarray], 
+               lr: float, 
+               cpd: float, 
+               ctr: float):
     (loss, aux), grads = jax.value_and_grad(total_loss, has_aux=True)(params, batch, cpd, ctr)
     params, opt_state = adam_update(params, grads, opt_state, lr)
     return params, opt_state, loss, aux[0], aux[1]

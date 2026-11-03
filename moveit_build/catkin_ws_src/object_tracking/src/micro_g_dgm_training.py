@@ -1,16 +1,31 @@
 #!/usr/bin/env python3
 import os
 import pickle
+import sys
 import time
 from pathlib import Path
 from typing import List
+
+# When this file is executed directly by rosrun, Python may not have the package
+# source tree on sys.path. Recover that path before importing the package.
+_script_dir = Path(__file__).resolve().parent
+for candidate in (_script_dir, *_script_dir.parents):
+    src_dir = candidate / "src"
+    if (src_dir / "object_tracking").exists():
+        sys.path.insert(0, str(src_dir))
+        break
+    if (candidate / "object_tracking").exists():
+        sys.path.insert(0, str(candidate))
+        break
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import rospy
+import tf2_ros
 from moveit_commander import MoveGroupCommander
 from moveit_msgs.srv import GetStateValidity
+from nav_msgs.msg import Odometry
 import random
 
 from object_tracking.dgm_jax import (
@@ -24,8 +39,20 @@ from object_tracking.fk_client import FKClient
 from object_tracking.micro_g_dgm_hjb_loss import adam_init, build_input, make_batch, train_step
 from object_tracking.micro_g_dgm_rollout import object_state_from_odom
 
+try:
+    from object_tracking.micro_g_dgm_training_object_odom import ObjectOdomSubscriber
+except ImportError:
+    # ROS script execution can happen before the package is on the import path.
+    module_dir = str(Path(__file__).resolve().parent)
+    if module_dir not in sys.path:
+        sys.path.insert(0, module_dir)
+    from micro_g_dgm_training_object_odom import ObjectOdomSubscriber
+
 from moveit_msgs.msg import RobotState 
 from sensor_msgs.msg import JointState
+
+
+
 
 def robot_state_from_q(active_joints, q):
     state = RobotState()
@@ -34,6 +61,7 @@ def robot_state_from_q(active_joints, q):
         position=[float(x) for x in q],
     )
     return state
+
 
 def as_bool(value):
     if isinstance(value, bool):
@@ -152,25 +180,47 @@ def batch_object_state_from_odom(fk_client, active_joints, q_np, b_np, r_np, v_o
     p_o_np = p_ee_np - r_np
     return object_state_from_odom(p_o_np, v_o_np)
 
-def online_collect_object_state_from_odom(dt, q_row, object_odom, dt_delta=0.01):
+def online_collect_object_state_from_odom(
+        dt, q_row, object_odom, dt_delta=0.01, max_age_s=0.5
+):
     """
      Collect object state(position, velocity, time_lapse) from odometry at time interval dt.
     """
-    current_time = rospy.get_time()
+    p_o, v_o, stamp = object_state_from_odom(object_odom)
+    stamp_sec = stamp.to_sec() if hasattr(stamp, "to_sec") else float(stamp)
+    odom_age = rospy.get_time() - stamp_sec
+    if odom_age < 0.0:
+        rospy.logwarn("Object odometry timestamp is in the future: dt=%.3f", odom_age)
+        return []
+    if odom_age > max_age_s:
+        rospy.logwarn("Object odometry timestamp is too old: dt=%.3f", odom_age)
+        return []
+
     object_state_list = []
-    for i in range(q_row.shape[0]):
-        p_o, v_o, stamp = object_state_from_odom(object_odom)
-        dt = current_time - stamp
-        if dt < 0.0:
-            rospy.logwarn("Object odometry timestamp is in the future: dt=%.3f", dt)
-            continue
-        if dt > 0.5:
-            rospy.logwarn("Object odometry timestamp is too old: dt=%.3f", dt)
-            continue
-        rospy.sleep(dt)  # Sleep for a short time to avoid overwhelming the FK service
-        object_state_list.append((p_o, v_o, dt + dt*dt_delta*random.uniform(-1, 1)))  # Add a small random noise to dt to avoid identical timestamps
-    return np.array(object_state_list)
-    
+    for _ in range(q_row.shape[0]):
+        noisy_age = odom_age + odom_age * dt_delta * random.uniform(-1, 1)
+        object_state_list.append((p_o, v_o, noisy_age))
+    # Keep this as a list: make_training_batch may pad it with .append().
+    return object_state_list
+
+
+def wait_for_fresh_object_odom(subscriber, timeout_s):
+    """Wait for a current message instead of reusing a stale training snapshot."""
+    deadline = time.monotonic() + timeout_s
+    while not rospy.is_shutdown():
+        object_odom = subscriber.latest_object_odom()
+        if object_odom is not None:
+            return object_odom
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                "No fresh object odometry received on {!r} within {:.1f} s; "
+                "check the topic publisher and ~object_max_age_s".format(
+                    subscriber.object_topic, timeout_s
+                )
+            )
+        rospy.sleep(0.02)
+    raise rospy.ROSInterruptException("ROS shutdown while waiting for object odometry")
+
 
 def reachability_shell_cost(p_ee_local_np, r_np, reach_min, reach_max, weight):
     if weight <= 0.0:
@@ -227,7 +277,8 @@ def make_training_batch(
         timeout_failure_cost,
         running_time_cost,
         fk_client,
-        object_odom,
+        object_odom_subscriber,
+        object_odom_wait_timeout,
         use_validity,
 
 ):
@@ -239,11 +290,26 @@ def make_training_batch(
         batch_size, rel_min, rel_max, goal_tol, entry_guard_width
     )
     v_o_np = sample_const_velocities(batch_size, vo_min, vo_max) # sample constant object velocities, consistent with the t/tau progression in the rollout
+    tau_np = np.random.uniform(0.0, T, (batch_size, 1)).astype(np.float64)[::-1]
 
-    object_state_list = online_collect_object_state_from_odom(tau_np, q_np, object_odom, dt_delta=0.01)
-    tau_np = np.array([state[2] for state in object_state_list], dtype=np.float64)
+    # tau_np = np.array([state[2] for state in object_state_list], dtype=np.float64)
+
+    # Sampling valid robot states may take long enough for an earlier odometry
+    # snapshot to expire, so fetch the message immediately before using it.
+    object_odom = wait_for_fresh_object_odom(
+        object_odom_subscriber, object_odom_wait_timeout
+    )
+    object_state_list = online_collect_object_state_from_odom(
+        tau_np,
+        q_np,
+        object_odom,
+        dt_delta=0.01,
+        max_age_s=object_odom_subscriber.object_max_age_s,
+    )
     if len(object_state_list) < batch_size:
         rospy.logwarn("Only collected %d/%d object states from odometry; using last known state for remaining samples", len(object_state_list), batch_size)
+        if not object_state_list:
+            raise RuntimeError("No usable object odometry samples were collected")
         last_state = object_state_list[-1]
         for _ in range(batch_size - len(object_state_list)):
             object_state_list.append(last_state)
@@ -269,12 +335,12 @@ def make_training_batch(
 
     distance_to_goal_np = np.maximum(0.0, np.linalg.norm(r_np, axis=1) - goal_tol)
     running_cost_np = 0.5 * Qr * distance_to_goal_np ** 2 + running_time_cost
-    running_cost_np += reachability_shell_cost(p_ee_local_np, r_np, reach_min, reach_max, Qreach)
+    # running_cost_np += reachability_shell_cost(p_ee_local_np, r_np, reach_min, reach_max, Qreach)
 
     timeout_distance_np = np.maximum(0.0, np.linalg.norm(r_t_np, axis=1) - goal_tol)
     phi_t_np = 0.5 * QrT * timeout_distance_np ** 2 + timeout_failure_cost
     phi_t_np += 0.5 * Qv * np.sum(v_o_t_np * v_o_t_np, axis=1)  
-    phi_t_np += reachability_shell_cost(p_ee_local_t_np, r_t_np, reach_min, reach_max, QreachT)
+    # phi_t_np += reachability_shell_cost(p_ee_local_t_np, r_t_np, reach_min, reach_max, QreachT)
 
     # Absorption is a spatial boundary condition for every remaining time.
     q_g_np = sample_q_batch(validity_svc, active_joints, group_name, jmin, jmax, bt_size, use_validity)
@@ -299,12 +365,14 @@ def make_training_batch(
         q_t_np=q_t_np,
         b_t_np=b_t_np,
         r_t_np=r_t_np,
+        p_o_t_np=p_ee_local_t_np - r_t_np,
         v_o_t_np=v_o_t_np,
         tau_t_np=tau_t_np,
         phi_t_np=phi_t_np,
         q_g_np=q_g_np,
         b_g_np=b_g_np,
         r_g_np=r_g_np,
+        p_o_g_np=p_ee_local_t_np - r_g_np,
         v_o_g_np=v_o_g_np,
         tau_g_np=tau_g_np,
         phi_g_np=phi_g_np,
@@ -328,7 +396,7 @@ def main():
     if len(active_joints) != 7:
         raise RuntimeError(f"Expected 7 active joints, got {len(active_joints)}: {active_joints}")
 
-    in_dim = 17
+    in_dim = 20
     T = float(rospy.get_param("~T", 2.0))
     iters = int(rospy.get_param("~iters", 5000))
     batch = int(rospy.get_param("~batch", 192))
@@ -353,7 +421,7 @@ def main():
 
     Qr = float(rospy.get_param("~Qr", 1e-2))
     QrT = float(rospy.get_param("~Qr_terminal", 1.0))
-    Qv = float(rospy.get_param("~Qv_terminal", 0.0))
+    Qv = float(rospy.get_param("~Qv_terminal", 0.20))
     Qreach = float(rospy.get_param("~Qreach", 1e-4))
     QreachT = float(rospy.get_param("~Qreach_terminal", 50e-2))
 
@@ -385,6 +453,8 @@ def main():
     jmin, jmax = panda_joint_limits()
     base_min = np.array(rospy.get_param("~base_min", [-0.50, -0.50, -0.20]), dtype=np.float64)
     base_max = np.array(rospy.get_param("~base_max", [0.50, 0.50, 0.50]), dtype=np.float64)
+    p_o_min = np.array(rospy.get_param("~p_o_min", [-5.0, -5.0, -1.0]), dtype=np.float64)
+    p_o_max = np.array(rospy.get_param("~p_o_max", [10.0, 5.0, 1.0]), dtype=np.float64)
     rel_min = np.array(rospy.get_param("~rel_min", [-0.60, -0.60, -0.60]), dtype=np.float64)
     rel_max = np.array(rospy.get_param("~rel_max", [0.60, 0.60, 0.60]), dtype=np.float64)
     reach_min = float(rospy.get_param("~reach_min", 0.20))
@@ -392,7 +462,6 @@ def main():
     vo_min = np.array(rospy.get_param("~vo_min", [-0.05, -0.05, -0.02]), dtype=np.float64)
     vo_max = np.array(rospy.get_param("~vo_max", [0.05, 0.05, 0.02]), dtype=np.float64)
 
-    
 
     fk_service = rospy.get_param("~fk_service", "/compute_fk")
     service_wait_timeout = float(rospy.get_param("~service_wait_timeout", 30.0))
@@ -402,6 +471,14 @@ def main():
         frame=rospy.get_param("~world_frame", "world"),
         timeout=service_wait_timeout,
     )
+
+    object_odom_subscriber = ObjectOdomSubscriber()
+    object_odom_wait_timeout = float(
+        rospy.get_param("~object_odom_wait_timeout", service_wait_timeout)
+    )
+    if object_odom_wait_timeout <= 0.0:
+        raise ValueError("~object_odom_wait_timeout must be positive")
+
 
     use_validity = as_bool(rospy.get_param("~use_state_validity", True))
     validity_svc = None
@@ -425,8 +502,8 @@ def main():
                 hidden=hidden,
                 blocks=pirate_blocks,
                 fourier_scale=fourier_scale,
-                input_min=np.concatenate([jmin, base_min, rel_min, vo_min, [0.0]]),
-                input_max=np.concatenate([jmax, base_max, rel_max, vo_max, [T]]),
+                input_min=np.concatenate([jmin, base_min, rel_min, vo_min, p_o_min, [0.0]]),
+                input_max=np.concatenate([jmax, base_max, rel_max, vo_max, p_o_max, [T]]),
             )
         elif architecture == "mlp":
             model = init_mlp_params(jax.random.PRNGKey(seed), in_dim=in_dim, hidden=hidden, depth=depth)
@@ -507,17 +584,20 @@ def main():
             timeout_failure_cost=timeout_failure_cost,
             running_time_cost=running_time_cost,
             fk_client=fk_client,
+            object_odom_subscriber=object_odom_subscriber,
+            object_odom_wait_timeout=object_odom_wait_timeout,
             use_validity=use_validity,
         )
         if physics_init_pending:
             boundary_x = jnp.concatenate([
                 build_input(
                     train_batch["q_t"], train_batch["b_t"], train_batch["r_t"],
+                    train_batch["p_o_t"],
                     train_batch["v_o_t"], train_batch["tau_t"],
                 ),
                 build_input(
                     train_batch["q_g"], train_batch["b_g"], train_batch["r_g"],
-                    train_batch["v_o_g"], train_batch["tau_g"],
+                    train_batch["p_o_g"], train_batch["v_o_g"], train_batch["tau_g"],
                 ),
             ], axis=0)
             boundary_targets = jnp.concatenate([train_batch["phi_t"], train_batch["phi_g"]])

@@ -41,7 +41,6 @@ def entry_gain(r, goal_pos_tol, entry_guard_width, entry_velocity_weight):
     )
     return entry_velocity_weight * blend
 
-
 def policy_terms(
         dv_dq,
         dv_db,
@@ -95,8 +94,9 @@ def value_grads_batch(params: Params, batch: Dict[str, jnp.ndarray], suffix: str
     dv_dq = jax.vmap(jax.grad(v_for_state, argnums=0))(*args)
     dv_db = jax.vmap(jax.grad(v_for_state, argnums=1))(*args)
     dv_dr = jax.vmap(jax.grad(v_for_state, argnums=2))(*args)
-    dv_dtau = jax.vmap(jax.grad(v_for_state, argnums=4))(*args).reshape(-1)
-    return dv_dq, dv_db, dv_dr, dv_dtau
+    dv_dp_o = jax.vmap(jax.grad(v_for_state, argnums=3))(*args)
+    dv_dtau = jax.vmap(jax.grad(v_for_state, argnums=5))(*args).reshape(-1)
+    return dv_dq, dv_db, dv_dr, dv_dp_o, dv_dtau
 
 
 def timeout_loss(params: Params, batch: Dict[str, jnp.ndarray]):
@@ -127,7 +127,7 @@ def goal_loss(params: Params, batch: Dict[str, jnp.ndarray]):
             batch["tau_g"],
         ),
     )
-    dv_dq, dv_db, dv_dr, _ = value_grads_batch(params, batch, "_g")
+    dv_dq, dv_db, dv_dr, _, _ = value_grads_batch(params, batch, "_g")
     u_q, u_b, _ = policy_terms(
         dv_dq,
         dv_db,
@@ -154,7 +154,7 @@ def goal_loss(params: Params, batch: Dict[str, jnp.ndarray]):
 
 
 def hjb_residual_loss(params: Params, batch: Dict[str, jnp.ndarray]):
-    dv_dq, dv_db, dv_dr, dv_dtau = value_grads_batch(params, batch)
+    dv_dq, dv_db, dv_dr, dv_dp_o, dv_dtau = value_grads_batch(params, batch)
 
     u_q, u_b, gain = policy_terms(
         dv_dq,
@@ -173,11 +173,12 @@ def hjb_residual_loss(params: Params, batch: Dict[str, jnp.ndarray]):
     r_dot = jnp.einsum("bij,bj->bi", batch["jac_ee"], u_q) + u_b - batch["v_o"]
     control_cost = 0.5 * jnp.sum((u_q ** 2) * batch["r_q_diag"].reshape(1, 7), axis=1)
     control_cost += 0.5 * jnp.sum((u_b ** 2) * batch["r_b_diag"].reshape(1, 3), axis=1)
-    # control_cost += 0.5 * gain * jnp.sum(r_dot ** 2, axis=1)
+    control_cost += 0.5 * gain * jnp.sum(r_dot ** 2, axis=1)
 
     drift_term = jnp.sum(dv_dq * u_q, axis=1)
     drift_term += jnp.sum(dv_db * u_b, axis=1)
     drift_term += jnp.sum(dv_dr * r_dot, axis=1)
+    drift_term += jnp.sum(dv_dp_o * batch["v_o"], axis=1)
 
     residual = -dv_dtau + batch["running_cost"].reshape(-1) + control_cost + drift_term
     position_ready = jnp.linalg.norm(batch["r"], axis=1) <= batch["goal_pos_tol"]
@@ -263,12 +264,14 @@ def make_batch(
         q_t_np,
         b_t_np,
         r_t_np,
+        p_o_t_np,
         v_o_t_np,
         tau_t_np,
         phi_t_np,
         q_g_np,
         b_g_np,
         r_g_np,
+        p_o_g_np,
         v_o_g_np,
         tau_g_np,
         phi_g_np,
@@ -294,12 +297,14 @@ def make_batch(
         "q_t": jnp.asarray(q_t_np, dtype=jnp.float32),
         "b_t": jnp.asarray(b_t_np, dtype=jnp.float32),
         "r_t": jnp.asarray(r_t_np, dtype=jnp.float32),
+        "p_o_t": jnp.asarray(p_o_t_np, dtype=jnp.float32),
         "v_o_t": jnp.asarray(v_o_t_np, dtype=jnp.float32),
         "tau_t": jnp.asarray(tau_t_np, dtype=jnp.float32),
         "phi_t": jnp.asarray(phi_t_np, dtype=jnp.float32),
         "q_g": jnp.asarray(q_g_np, dtype=jnp.float32),
         "b_g": jnp.asarray(b_g_np, dtype=jnp.float32),
         "r_g": jnp.asarray(r_g_np, dtype=jnp.float32),
+        "p_o_g": jnp.asarray(p_o_g_np, dtype=jnp.float32),
         "v_o_g": jnp.asarray(v_o_g_np, dtype=jnp.float32),
         "tau_g": jnp.asarray(tau_g_np, dtype=jnp.float32),
         "phi_g": jnp.asarray(phi_g_np, dtype=jnp.float32),
@@ -330,8 +335,8 @@ def policy_np(
         entry_guard_width,
         entry_velocity_weight,
 ):
-    (_, grads) = value_and_grads_jit(params, q, b, r, v_o, tau)
-    dv_dq, dv_db, dv_dr, _ = grads
+    (_, grads) = value_and_grads_jit(params, q, b, r, p_o, v_o, tau)
+    dv_dq, dv_db, dv_dr, _, _, _ = grads
     u_q, u_b, _ = policy_terms(
         dv_dq.reshape(1, 7),
         dv_db.reshape(1, 3),
@@ -339,7 +344,6 @@ def policy_np(
         jnp.asarray(jac_ee, dtype=jnp.float32).reshape(1, 3, 7),
         jnp.asarray(r_q_diag, dtype=jnp.float32),
         jnp.asarray(r_b_diag, dtype=jnp.float32),
-        jnp.asarray(p_o, dtype=jnp.float32).reshape(1, 3),
         jnp.asarray(r, dtype=jnp.float32).reshape(1, 3),
         jnp.asarray(v_o, dtype=jnp.float32).reshape(1, 3),
         jnp.asarray(goal_pos_tol, dtype=jnp.float32),

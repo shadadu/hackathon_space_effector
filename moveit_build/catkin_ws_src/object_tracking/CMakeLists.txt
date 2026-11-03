@@ -72,6 +72,7 @@ catkin_install_python(
     src/micro_g_dgm_planner_node.py
     src/micro_g_dgm_training.py
     src/micro_g_dgm_inference_trials.py
+    src/micro_g_dgm_training_object_odom.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
