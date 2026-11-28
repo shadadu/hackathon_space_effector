@@ -19,8 +19,8 @@ from object_tracking.micro_g_dgm_rollout import (
     is_target_reachable,
     object_state_from_odom,
     rollout_micro_g_dgm_persistent_policy,
-    rollout_micro_g_dgm_policy,
     target_reach_distance,
+    jacobian_from_group 
 )
 
 

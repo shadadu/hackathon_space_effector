@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements.txt
+!catkin_ws_src/
+!catkin_ws_src/**
+**/__pycache__
+**/*.pyc

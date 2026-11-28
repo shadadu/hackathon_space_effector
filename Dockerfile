@@ -1,9 +1,11 @@
+# syntax=docker/dockerfile:1
 # =======================================
 # Base image: ROS Noetic (Ubuntu 20.04)
 # =======================================
 #FROM ros:noetic-ros-core
 ARG ROS_PLATFORM=linux/amd64
 FROM --platform=${ROS_PLATFORM} ros:noetic-ros-core
+ARG ROS_PLATFORM
 #FROM --platform=linux/amd64 ros:noetic-desktop-full
 
 # Match the frozen ROS Noetic repository with an immutable Ubuntu snapshot.
@@ -11,31 +13,39 @@ FROM --platform=${ROS_PLATFORM} ros:noetic-ros-core
 # dropped, leaving apt with only the ROS index and causing misleading "not
 # installable" errors for Ubuntu packages such as Qt, Ogre, Assimp, and Gazebo.
 ARG UBUNTU_SNAPSHOT=20250609T000000Z
+# Keep downloaded debs in the BuildKit cache across apt invocations.
 RUN sed -i \
     -e "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" \
     -e "s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" \
-    /etc/apt/sources.list
+    /etc/apt/sources.list \
+    && rm -f /etc/apt/apt.conf.d/docker-clean
 
+# Retry transient 5xx responses from snapshot.ubuntu.com during both index and
+# archive downloads.
 # Install basic tools and Python packages
-RUN apt-get update && apt-get install -y \
+RUN --mount=type=cache,id=focal-apt-lists-${ROS_PLATFORM},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=focal-apt-archives-${ROS_PLATFORM},target=/var/cache/apt/archives,sharing=locked \
+    apt-get -o Acquire::Retries=10 -o Acquire::https::Timeout=120 update \
+    && apt-get -o Acquire::Retries=10 -o Acquire::https::Timeout=120 install -y \
     python3-pip \
     python3-catkin-tools \
     python3-rosdep \
     git \
     ros-noetic-rospy \
     ros-noetic-tf2 \
-    ros-noetic-tf2-ros \
-    && rm -rf /var/lib/apt/lists/*
+    ros-noetic-tf2-ros
 
-RUN apt-get update && apt-get install -y \
+RUN --mount=type=cache,id=focal-apt-lists-${ROS_PLATFORM},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=focal-apt-archives-${ROS_PLATFORM},target=/var/cache/apt/archives,sharing=locked \
+    apt-get -o Acquire::Retries=10 -o Acquire::https::Timeout=120 update \
+    && apt-get -o Acquire::Retries=10 -o Acquire::https::Timeout=120 install -y \
     ros-noetic-geometry-msgs \
     ros-noetic-sensor-msgs \
     ros-noetic-std-msgs \
     ros-noetic-visualization-msgs \
     ros-noetic-rviz \
     ros-noetic-gazebo-ros \
-    ros-noetic-gazebo-ros-pkgs \
-    && rm -rf /var/lib/apt/lists/*
+    ros-noetic-gazebo-ros-pkgs
 
 
 # Initialize rosdep (Added fix for potential double-init)
@@ -59,7 +69,10 @@ RUN /bin/bash -c "source /opt/ros/noetic/setup.bash && catkin_init_workspace"
 RUN mkdir -p ./astrobee_grasp
 COPY ./astrobee_grasp/package.xml ./astrobee_grasp/package.xml
 WORKDIR $CATKIN_WS
-RUN apt-get update && rosdep install --from-paths src --ignore-src -r -y && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,id=focal-apt-lists-${ROS_PLATFORM},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=focal-apt-archives-${ROS_PLATFORM},target=/var/cache/apt/archives,sharing=locked \
+    apt-get -o Acquire::Retries=10 -o Acquire::https::Timeout=120 update \
+    && rosdep install --from-paths src --ignore-src -r -y
 #
 ## Install desktop + VNC
 #RUN apt-get update && apt-get install -y \
@@ -87,7 +100,7 @@ RUN apt-get update && rosdep install --from-paths src --ignore-src -r -y && rm -
 
 # Install Python dependencies
 COPY ./requirements.txt /tmp/requirements.txt
-RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip pip3 install -r /tmp/requirements.txt
 
 # Copy application source after dependency installation for fast code rebuilds.
 WORKDIR $CATKIN_WS/src

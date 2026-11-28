@@ -916,7 +916,7 @@ def rollout_micro_g_dgm_persistent_policy(
             jac = jacobian_from_group(group, q)
             # rospy.loginfo("Pre policy Rollout step %d/%d: t=%s, tau=%s, q=%s, b=%s, r=%s, v_o=%s", k, N, t_s, tau, q, b, r, v_o)
             u_q_k1, u_b_k1 = policy_np(
-                        model, q, b, r, v_o, np.array([tau], dtype=np.float64),
+                        model, q, b, r, p_o, v_o, np.array([tau], dtype=np.float64),
                         jac, cfg.R_q_diag, cfg.R_b_diag,
                         cfg.grasp_pos_tol, cfg.entry_guard_width, cfg.entry_velocity_weight,
                     )
@@ -957,7 +957,7 @@ def rollout_micro_g_dgm_persistent_policy(
                 tau2 = max(tau - dt, 0.0)
 
                 u_q_k2, u_b_k2 = policy_np(
-                        model, q_k1+q, b_k1+b, r_k1, v_o, np.array([tau2], dtype=np.float64),
+                        model, q_k1+q, b_k1+b, r_k1, p_o, v_o, np.array([tau2], dtype=np.float64),
                         jac, cfg.R_q_diag, cfg.R_b_diag,
                         cfg.grasp_pos_tol, cfg.entry_guard_width, cfg.entry_velocity_weight,
                     )
@@ -973,21 +973,21 @@ def rollout_micro_g_dgm_persistent_policy(
                 if cfg.base_min is not None and cfg.base_max is not None:
                     b = clamp(b, cfg.base_min, cfg.base_max)
 
-                new_q = q + dt *(u_q_k1 + u_q_k2)/2.0
-                new_b = b + dt *(u_b_k1 + u_b_k2)/2.0
+                q = q - dt *(u_q_k1 + u_q_k2)/2.0
+                b = b - dt *(u_b_k1 + u_b_k2)/2.0
 
-                latest_odom = get_latest_object_state(object_odom, object_state_provider)
-                msg_age = (rospy.Time.now() - stamp).to_sec()
-                o_dt = msg_age
-                p_o, v_o, stamp = object_state_from_odom(object_odom)
+                # latest_odom = get_latest_object_state(object_odom, object_state_provider)
+                # msg_age = (rospy.Time.now() - stamp).to_sec()
+                # o_dt = msg_age
+                # p_o, v_o, stamp = object_state_from_odom(object_odom)
 
-                new_p_ee_local = fk_client.ee_position(active_joints, new_q)
-                new_p_ee = new_b + new_p_ee_local
-                r_new = new_p_ee - p_o
-                if np.linalg.norm(r_new) <= min_ee_dist:
-                    q = new_q
-                    b = new_b   
-                    r = r_new
+                # new_p_ee_local = fk_client.ee_position(active_joints, new_q)
+                # new_p_ee = new_b + new_p_ee_local
+                # r_new = new_p_ee - p_o
+                # if np.linalg.norm(r_new) <= min_ee_dist:
+                #     q = new_q
+                #     b = new_b   
+                #     r = r_new
 
                 rospy.loginfo("Rollout step %d/%d: t=%s, tau=%s, dt=%s, o_dt=%s, u_q=%s, u_b=%s", k, N, t_s, tau, dt, o_dt, format_array(u_q, 3), format_array(u_b, 3))
             
@@ -996,7 +996,6 @@ def rollout_micro_g_dgm_persistent_policy(
 
                 r = p_ee - p_o
                 ee_o_dist = np.linalg.norm(r)
-                ee_o_dist_ = ee_o_dist
                 object_base_dist = target_reach_distance(b, p_o)
                 if ee_o_dist < min_ee_dist:
                     min_ee_dist = ee_o_dist

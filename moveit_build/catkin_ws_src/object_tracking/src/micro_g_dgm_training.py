@@ -329,17 +329,22 @@ def make_training_batch(
     b_t_np = sample_box(bt_size, base_min, base_max)
     # tau is remaining time, so horizon expiration is always tau == 0.
     r_t_np = sample_outside_goal(bt_size, rel_min, rel_max, goal_tol)
-    v_o_t_np = v_o_np[np.random.choice(v_o_np.shape[0], size=bt_size, replace=True), :] # sample from the training batch to ensure consistency with the sampled object velocities
+    # Reuse measured object velocities for the timeout boundary. A Jacobian
+    # maps joint velocity (not joint position) to end-effector velocity, and no
+    # timeout control velocity is available while constructing this batch.
+    v_o_t_np = v_o_np[
+        np.random.choice(v_o_np.shape[0], size=bt_size, replace=True), :
+    ]
     tau_t_np = np.zeros((bt_size, 1), dtype=np.float64)
     p_ee_local_t_np = fk_position_batch(fk_client, active_joints, q_t_np)
 
     distance_to_goal_np = np.maximum(0.0, np.linalg.norm(r_np, axis=1) - goal_tol)
-    running_cost_np = 0.5 * Qr * distance_to_goal_np ** 2 + running_time_cost
+    running_cost_np = 0.5 * Qr * distance_to_goal_np ** 2 # + running_time_cost
     # running_cost_np += reachability_shell_cost(p_ee_local_np, r_np, reach_min, reach_max, Qreach)
 
     timeout_distance_np = np.maximum(0.0, np.linalg.norm(r_t_np, axis=1) - goal_tol)
     phi_t_np = 0.5 * QrT * timeout_distance_np ** 2 + timeout_failure_cost
-    phi_t_np += 0.5 * Qv * np.sum(v_o_t_np * v_o_t_np, axis=1)  
+    # phi_t_np += 0.5 * Qv * np.sum(v_o_t_np * v_o_t_np, axis=1)
     # phi_t_np += reachability_shell_cost(p_ee_local_t_np, r_t_np, reach_min, reach_max, QreachT)
 
     # Absorption is a spatial boundary condition for every remaining time.
@@ -420,21 +425,21 @@ def main():
     pretrain_path = rospy.get_param("~pretrain_path", out_path)
 
     Qr = float(rospy.get_param("~Qr", 1e-2))
-    QrT = float(rospy.get_param("~Qr_terminal", 1.0))
+    QrT = float(rospy.get_param("~Qr_terminal", 5.0))
     Qv = float(rospy.get_param("~Qv_terminal", 0.20))
     Qreach = float(rospy.get_param("~Qreach", 1e-4))
     QreachT = float(rospy.get_param("~Qreach_terminal", 50e-2))
 
     Cpd = float(rospy.get_param("~Cpd", 1e5))
-    Ctr = float(rospy.get_param("~Ctr", 1e-2))
-    Cgoal = float(rospy.get_param("~Cgoal", 1e3))
+    Ctr = float(rospy.get_param("~Ctr", 2.0))
+    Cgoal = float(rospy.get_param("~Cgoal", 1.0))
     Cd = float(rospy.get_param("~Cd", 1e3))
 
     goal_tol = float(rospy.get_param("~goal_tol", 1e-1))
     goal_vel_tol = float(
         rospy.get_param("~goal_vel_tol", rospy.get_param("~grasp_vel_tol", 0.5))
     )
-    entry_guard_width = float(rospy.get_param("~entry_guard_width", 0.10))
+    entry_guard_width = float(rospy.get_param("~entry_guard_width", 0.20))
     entry_velocity_weight = float(rospy.get_param("~entry_velocity_weight", 10.0))
     timeout_failure_cost = float(rospy.get_param("~timeout_failure_cost", 0.0))
     running_time_cost = float(rospy.get_param("~running_time_cost", 0.0))
@@ -605,7 +610,7 @@ def main():
             opt_state = adam_init(model)
             physics_init_pending = False
             rospy.loginfo("Initialized PirateNet output layer from timeout and goal boundaries")
-        model, opt_state, loss, loss_pde, loss_timeout, loss_distance, loss_goal = train_step(
+        model, opt_state, loss, loss_pde, loss_timeout, loss_goal, loss_distance = train_step(
             model, opt_state, train_batch, lr, Cpd,  Ctr, Cd, Cgoal, grad_clip_norm
         )
         last_loss = float(loss)
@@ -614,12 +619,12 @@ def main():
             elapsed = time.time() - t0
             save_checkpoint(out_path, model, opt_state, meta=meta, loss=last_loss)
             rospy.loginfo(
-                "micro_g iter=%d pde=%.6f timeout=%.6f distance=%.6f goal=%.6f loss=%.6f elapsed=%.1fs",
-                it, float(loss_pde), float(loss_timeout), float(loss_distance), float(loss_goal), last_loss, elapsed,
+                "micro_g iter=%d pde=%.6f timeout=%.6f goal=%.6f distance=%.6f loss=%.6f elapsed=%.1fs",
+                it, float(loss_pde), float(loss_timeout), float(loss_goal), float(loss_distance), last_loss, elapsed,
             )
             with open(train_perf_path, "a") as f:
                 f.write(
-                    f"{it},{float(loss_pde)},{float(loss_timeout)},{float(loss_distance)},{float(loss_goal)},{last_loss},{elapsed}\n"
+                    f"{it},{float(loss_pde)},{float(loss_timeout)},{float(loss_goal)},{float(loss_distance)},{last_loss},{elapsed}\n"
                 )
 
     save_checkpoint(out_path, model, opt_state, meta=meta, loss=last_loss)

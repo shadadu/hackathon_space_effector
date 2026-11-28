@@ -29,9 +29,9 @@ MASTER_TIMEOUT="${MASTER_TIMEOUT:-20}"
 ASTROBEE_TIMEOUT="${ASTROBEE_TIMEOUT:-120}"
 MOVEIT_TIMEOUT="${MOVEIT_TIMEOUT:-300}"
 
-DGM_MODEL_PATH="${DGM_MODEL_PATH:-/root/catkin_ws/src/object_tracking/models/panda_dgm_v1.pkl}"
-DGM_NODE_NAME="${DGM_NODE_NAME:-dgm_planner_node}"
-DGM_SERVICE_NAME="${DGM_SERVICE_NAME:-/dgm/get_motion_plan}"
+DGM_MODEL_PATH="${DGM_MODEL_PATH:-/root/catkin_ws/src/object_tracking/models/micro_g_dgm_v1.pkl}"
+DGM_NODE_NAME="${DGM_NODE_NAME:-micro_g_dgm_planner_node}"
+DGM_SERVICE_NAME="${DGM_SERVICE_NAME:-/micro_g_dgm/get_motion_plan}"
 
 LAST_STEP="init"
 
@@ -224,6 +224,7 @@ wait_for_node() {
   local container="$1"
   local node="$2"
   local timeout="$3"
+  local log_file="${4:-}"
   local start
   start="$(date +%s)"
 
@@ -234,6 +235,10 @@ wait_for_node() {
       return 0
     fi
     if (( $(date +%s) - start > timeout )); then
+      if [[ -n "$log_file" ]]; then
+        warn "Last output from $node ($log_file)"
+        ros_exec "$container" "tail -n 200 '$log_file'" >&2 || true
+      fi
       fail "Timed out waiting for node: $node"
     fi
     sleep 1
@@ -302,61 +307,61 @@ start_idle_container() {
 
 start_dgm_service() {
   local container="$1"
-  local ik_service="$2"
+  local fk_service="$2"
   local model_path="$3"
 
   LAST_STEP="start_dgm_service"
 
-  log "Ensuring DGM model exists: $model_path"
+  log "Ensuring Micro-g DGM model exists: $model_path"
   if ! ros_exec "$container" "[ -f '$model_path' ]"; then
-    warn "DGM model missing. Running short pretrain..."
-    ros_bg_exec "$container" "/root/start_logs/dgm_pretrain.log" \
-      "rosrun object_tracking dgm_training.py _T:=2.0 _iters:=20 _ft_iters:=0 _batch:=192 _out_path:=$model_path"
+    warn "Micro-g DGM model missing. Running short pretrain..."
+    ros_bg_exec "$container" "/root/start_logs/micro_g_dgm_pretrain.log" \
+      "rosrun object_tracking micro_g_dgm_training.py _T:=2.0 _iters:=20 _ft_iters:=0 _batch:=192 _fk_service:=$fk_service _out_path:=$model_path"
 
     local start
     start="$(date +%s)"
     while true; do
       if ros_exec "$container" "[ -f '$model_path' ]"; then
-        ok "DGM model created: $model_path"
+        ok "Micro-g DGM model created: $model_path"
         break
       fi
       if (( $(date +%s) - start > 280 )); then
-        ros_exec "$container" "tail -n 200 /root/start_logs/dgm_pretrain.log || true" || true
-        fail "Timed out waiting for DGM model file"
+        ros_exec "$container" "tail -n 200 /root/start_logs/micro_g_dgm_pretrain.log || true" || true
+        fail "Timed out waiting for Micro-g DGM model file"
       fi
       sleep 2
     done
   else
-    ok "DGM model exists"
+    ok "Micro-g DGM model exists"
   fi
 
-  log "Stopping old DGM node, if any"
+  log "Stopping old micro-g DGM node, if any"
   ros_exec "$container" "
 if rosnode list 2>/dev/null | grep -qx '/$DGM_NODE_NAME'; then
   rosnode kill '/$DGM_NODE_NAME' || true
 fi
 " || true
 
-  log "Starting DGM planner node"
-  ros_bg_exec "$container" "/root/start_logs/dgm_planner.log" \
-    "rosrun object_tracking dgm_planner_node.py \
+  log "Starting micro-g DGM planner node"
+  ros_bg_exec "$container" "/root/start_logs/micro_g_dgm_planner.log" \
+    "rosrun object_tracking micro_g_dgm_planner_node.py \
       __name:=$DGM_NODE_NAME \
       _service_name:=$DGM_SERVICE_NAME \
-      _ik_service:=$ik_service \
+      _fk_service:=$fk_service \
       _group_name:=panda_arm \
       _ee_link:=panda_hand \
       _model_path:=$model_path"
 
-  wait_for_node "$container" "/$DGM_NODE_NAME" 60
+  wait_for_node "$container" "/$DGM_NODE_NAME" 60 "/root/start_logs/micro_g_dgm_planner.log"
 
   local dgm_svc
   dgm_svc="$(find_first_service "$container" 60 "$DGM_SERVICE_NAME")" || {
-    warn "DGM planner log:"
-    ros_exec "$container" "tail -n 200 /root/start_logs/dgm_planner.log || true" || true
-    fail "DGM service failed to start: $DGM_SERVICE_NAME"
+    warn "Micro-g DGM planner log:"
+    ros_exec "$container" "tail -n 200 /root/start_logs/micro_g_dgm_planner.log || true" || true
+    fail "Micro-g DGM service failed to start: $DGM_SERVICE_NAME"
   }
 
-  ok "DGM service available: $dgm_svc"
+  ok "Micro-g DGM service available: $dgm_svc"
 }
 
 start_and_test_jacobian_server() {
@@ -460,10 +465,13 @@ wait_for_param "$MOVEIT_NAME" "/robot_description" "$MOVEIT_TIMEOUT"
 
 IK_SVC="$(find_first_service "$MOVEIT_NAME" "$MOVEIT_TIMEOUT" "/compute_ik" "/move_group/compute_ik")" \
   || fail "No IK service found"
+FK_SVC="$(find_first_service "$MOVEIT_NAME" "$MOVEIT_TIMEOUT" "/compute_fk" "/move_group/compute_fk")" \
+  || fail "No FK service found"
 PLAN_SVC="$(find_first_service "$MOVEIT_NAME" "$MOVEIT_TIMEOUT" "/plan_kinematic_path" "/move_group/plan_kinematic_path")" \
   || fail "No planning service found"
 
 ok "Found IK service: $IK_SVC"
+ok "Found FK service: $FK_SVC"
 ok "Found planning service: $PLAN_SVC"
 
 ############################################
@@ -472,9 +480,9 @@ ok "Found planning service: $PLAN_SVC"
 start_and_test_jacobian_server "$MOVEIT_NAME" "$MOVEIT_TIMEOUT"
 
 ############################################
-# DGM planner
+# Micro-g DGM planner
 ############################################
-start_dgm_service "$MOVEIT_NAME" "$IK_SVC" "$DGM_MODEL_PATH"
+start_dgm_service "$MOVEIT_NAME" "$FK_SVC" "$DGM_MODEL_PATH"
 
 ############################################
 # Controller manager param
@@ -490,4 +498,4 @@ fi
 
 LAST_STEP="done"
 log "Stack is up and checks passed."
-ok "ROS master + Astrobee + MoveIt + Jacobian + DGM are running on network '$NET_NAME'"
+ok "ROS master + Astrobee + MoveIt + Jacobian + Micro-g DGM are running on network '$NET_NAME'"

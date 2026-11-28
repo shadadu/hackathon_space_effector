@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements.txt
+!astrobee_grasp/
+!astrobee_grasp/**
+**/__pycache__
+**/*.pyc

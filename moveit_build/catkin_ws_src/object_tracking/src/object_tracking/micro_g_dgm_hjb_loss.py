@@ -111,7 +111,7 @@ def timeout_loss(params: Params, batch: Dict[str, jnp.ndarray]):
             batch["tau_t"],
         ),
     )
-    return jnp.mean((v_t.reshape(-1) - batch["phi_t"].reshape(-1)) ** 2)
+    return jnp.mean((v_t.reshape(-1) - batch["phi_t"].reshape(-1)) ** 2), v_t
 
 
 def goal_loss(params: Params, batch: Dict[str, jnp.ndarray]):
@@ -150,10 +150,10 @@ def goal_loss(params: Params, batch: Dict[str, jnp.ndarray]):
     entry_violation = jnp.maximum(
         0.0, jnp.linalg.norm(v_rel, axis=1) - batch["goal_vel_tol"]
     )
-    return restricted_value_loss + batch["entry_velocity_weight"] * jnp.mean(entry_violation ** 2)
+    return restricted_value_loss + batch["entry_velocity_weight"] * jnp.mean(entry_violation ** 2), v_g
 
 
-def hjb_residual_loss(params: Params, batch: Dict[str, jnp.ndarray]):
+def hjb_residual_and_velocity(params: Params, batch: Dict[str, jnp.ndarray]):
     dv_dq, dv_db, dv_dr, dv_dp_o, dv_dtau = value_grads_batch(params, batch)
 
     u_q, u_b, gain = policy_terms(
@@ -184,20 +184,30 @@ def hjb_residual_loss(params: Params, batch: Dict[str, jnp.ndarray]):
     position_ready = jnp.linalg.norm(batch["r"], axis=1) <= batch["goal_pos_tol"]
     velocity_ready = jnp.linalg.norm(r_dot, axis=1) <= batch["goal_vel_tol"]
     continuation = jnp.logical_not(jnp.logical_and(position_ready, velocity_ready)).astype(residual.dtype)
-    return jnp.sum(continuation * residual ** 2) / jnp.maximum(jnp.sum(continuation), 1.0)
+    loss = jnp.sum(continuation * residual ** 2) / jnp.maximum(jnp.sum(continuation), 1.0)
+    return loss, r_dot
+
+
+def hjb_residual_loss(params: Params, batch: Dict[str, jnp.ndarray]):
+    return hjb_residual_and_velocity(params, batch)[0]
 
 
 def total_loss(params: Params, batch: Dict[str, jnp.ndarray], cpd: float, ctr: float, cd: float, cgoal: float):
-    loss_pde = hjb_residual_loss(params, batch)
-    loss_timeout = timeout_loss(params, batch)
-    loss_goal = goal_loss(params, batch)
-    loss_distance = distance_loss(batch["r"], batch["goal_pos_tol"])
-    loss = cpd * loss_pde + ctr * loss_timeout + cd * loss_distance + cgoal * loss_goal
-    return loss, (loss_pde, loss_timeout, loss_distance, loss_goal)
+    loss_pde, r_dot = hjb_residual_and_velocity(params, batch)
+    loss_timeout, v_t = timeout_loss(params, batch)
+    loss_goal, v_g = goal_loss(params, batch)
+    loss_distance = distance_loss(batch, r_dot)
+    loss = cpd * loss_pde + ctr * loss_timeout  + cgoal * loss_goal + cd * loss_distance
+    return loss, (loss_pde, loss_timeout, loss_goal, loss_distance)
 
-def distance_loss(r, goal_pos_tol):
-    distance = jnp.linalg.norm(r, axis=1)
-    return jnp.mean(jnp.maximum(0.0, distance - goal_pos_tol) ** 2)
+def distance_loss(batch, r_dot):
+    # One Euler step using the Jacobian at the sampled joint configuration.
+    dt = jnp.clip(batch["tau"].reshape(-1, 1), 0.0, 0.01)
+    next_r = batch["r"] + dt * r_dot
+    distance_sq = jnp.sum(next_r ** 2, axis=1)
+    distance = jnp.sqrt(jnp.maximum(distance_sq, 1e-12))
+    return jnp.mean(jnp.maximum(0.0, distance - batch["goal_pos_tol"]) ** 2)
+
 
 
 def adam_init(params: Params) -> AdamState:
@@ -249,7 +259,7 @@ def train_step(
         params, batch, cpd, ctr, cd, cgoal
     )
     params, opt_state = adam_update(params, grads, opt_state, lr, clip_norm)
-    return params, opt_state, loss, aux[0], aux[1], aux[2], aux[3]
+    return params, opt_state, loss, *aux
 
 
 def make_batch(

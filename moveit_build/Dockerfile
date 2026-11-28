@@ -1,8 +1,8 @@
+# syntax=docker/dockerfile:1
 ARG ROS_PLATFORM=linux/amd64
-ARG JAX_VARIANT=cpu
 FROM --platform=${ROS_PLATFORM} ros:noetic
+ARG ROS_PLATFORM
 
-ARG JAX_VARIANT=cpu
 ARG UBUNTU_SNAPSHOT=20250609T000000Z
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -11,12 +11,20 @@ ENV DEBIAN_FRONTEND=noninteractive
 # Plain-HTTP requests to the base image's archive mirrors can be silently
 # dropped, leaving apt with only the ROS index and causing misleading
 # "not installable" errors for Ubuntu packages.
+# Keep downloaded debs in the BuildKit cache across apt invocations.
 RUN sed -i \
     -e "s|http://archive.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" \
     -e "s|http://security.ubuntu.com/ubuntu/|https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/|g" \
-    /etc/apt/sources.list
+    /etc/apt/sources.list \
+    && rm -f /etc/apt/apt.conf.d/docker-clean
 
-RUN apt-get update --fix-missing && apt-get install -y \
+# snapshot.ubuntu.com occasionally returns transient 5xx responses. Apply the
+# retry policy to both the index refresh and package downloads; --fix-missing
+# on `apt-get update` alone does not retry a failed archive download.
+RUN --mount=type=cache,id=focal-apt-lists-${ROS_PLATFORM},target=/var/lib/apt/lists,sharing=locked \
+    --mount=type=cache,id=focal-apt-archives-${ROS_PLATFORM},target=/var/cache/apt/archives,sharing=locked \
+    apt-get -o Acquire::Retries=10 -o Acquire::https::Timeout=120 update \
+    && apt-get -o Acquire::Retries=10 -o Acquire::https::Timeout=120 install -y \
     build-essential \
     python3-catkin-tools \
     python3-pip \
@@ -46,12 +54,11 @@ RUN apt-get update --fix-missing && apt-get install -y \
     ros-noetic-tf2-geometry-msgs \
     ros-noetic-tf2-ros \
     ros-noetic-trajectory-msgs \
-    ros-noetic-xacro \
-    && rm -rf /var/lib/apt/lists/*
+    ros-noetic-xacro
 
 # Ubuntu 20.04's apt pip is too old to resolve some modern manylinux wheels.
 # Keep packaging-tool pins compatible with ROS Noetic's Python 3.8.
-RUN pip3 install --no-cache-dir --upgrade \
+RUN --mount=type=cache,target=/root/.cache/pip pip3 install --upgrade \
     pip==24.0 \
     setuptools==68.2.2 \
     wheel==0.42.0 \
@@ -59,17 +66,19 @@ RUN pip3 install --no-cache-dir --upgrade \
 
 # Install Python dependencies
 COPY ./requirements.txt /tmp/requirements.txt
-RUN pip3 install --no-cache-dir -r /tmp/requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip pip3 install -r /tmp/requirements.txt
 
 # JAX wheels are installed separately because CPU and CUDA builds use different
 # release indexes on the Python 3.8-compatible JAX line.
-RUN if [ "$JAX_VARIANT" = "cpu" ]; then \
-      pip3 install --no-cache-dir \
+ARG JAX_VARIANT=cpu
+RUN --mount=type=cache,target=/root/.cache/pip \
+    if [ "$JAX_VARIANT" = "cpu" ]; then \
+      pip3 install \
         -f https://storage.googleapis.com/jax-releases/jax_releases.html \
         jax==0.4.12 \
         jaxlib==0.4.12; \
     elif [ "$JAX_VARIANT" = "cuda12" ]; then \
-      pip3 install --no-cache-dir \
+      pip3 install \
         -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html \
         jax==0.4.12 \
         'jaxlib==0.4.12+cuda12.cudnn89' \
@@ -82,7 +91,7 @@ RUN if [ "$JAX_VARIANT" = "cpu" ]; then \
         nvidia-cusolver-cu12 \
         nvidia-cusparse-cu12; \
     elif [ "$JAX_VARIANT" = "cuda11" ]; then \
-      pip3 install --no-cache-dir \
+      pip3 install \
         -f https://storage.googleapis.com/jax-releases/jax_cuda_releases.html \
         jax==0.4.12 \
         'jaxlib==0.4.12+cuda11.cudnn86' \
